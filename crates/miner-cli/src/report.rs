@@ -9,8 +9,7 @@ use miner_backend::speed::SpeedSummary;
 use miner_backend::{Hit, Reporter};
 use miner_core::{MineMode, to_checksum_address};
 
-const CLEAR_LINE: &str = "[2K
-";
+const CLEAR_LINE: &str = "\x1b[2K\r";
 const TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
@@ -89,17 +88,17 @@ impl GpuTelemetry {
                 return &self.cached;
             };
 
-            let mut parts: Vec<String> = Vec::with_capacity(4);
+            let mut metrics: Vec<String> = Vec::with_capacity(3);
             if let Some(busy) = Self::read_u64(&dev.join("gpu_busy_percent")) {
-                parts.push(format!("{busy}%"));
+                metrics.push(format!("{busy}%"));
             }
             if let Some(uw) = Self::read_u64(&hm.join("power1_average"))
                 .or_else(|| Self::read_u64(&hm.join("power1_input")))
             {
-                parts.push(format!("{}W", (uw + 500_000) / 1_000_000));
+                metrics.push(format!("{}W", (uw + 500_000) / 1_000_000));
             }
             if let Some(hz) = Self::read_u64(&hm.join("freq1_input")) {
-                parts.push(format!("{}MHz", hz / 1_000_000));
+                metrics.push(format!("{}MHz", hz / 1_000_000));
             }
 
             let mut edge = None;
@@ -108,7 +107,10 @@ impl GpuTelemetry {
             for idx in 1..=4 {
                 let label_path = hm.join(format!("temp{idx}_label"));
                 let input_path = hm.join(format!("temp{idx}_input"));
-                let (Ok(label), Some(mc)) = (std::fs::read_to_string(label_path), Self::read_u64(&input_path)) else {
+                let (Ok(label), Some(mc)) = (
+                    std::fs::read_to_string(label_path),
+                    Self::read_u64(&input_path),
+                ) else {
                     continue;
                 };
                 let c = (mc + 500) / 1000;
@@ -121,22 +123,27 @@ impl GpuTelemetry {
             }
             let mut temps: Vec<String> = Vec::with_capacity(3);
             if let Some(c) = edge {
-                temps.push(format!("e{c}"));
+                temps.push(format!("edge {c}°C"));
             }
             if let Some(c) = junc {
-                temps.push(format!("j{c}"));
+                temps.push(format!("junc {c}°C"));
             }
             if let Some(c) = mem {
-                temps.push(format!("m{c}"));
-            }
-            if !temps.is_empty() {
-                parts.push(format!("{}°C", temps.join("/")));
+                temps.push(format!("mem {c}°C"));
             }
 
-            if parts.is_empty() {
+            let mut sections: Vec<String> = Vec::with_capacity(2);
+            if !metrics.is_empty() {
+                sections.push(metrics.join("  "));
+            }
+            if !temps.is_empty() {
+                sections.push(temps.join("  "));
+            }
+
+            if sections.is_empty() {
                 self.cached.clear();
             } else {
-                self.cached = format!(" | {}", parts.join(" "));
+                self.cached = format!("  |  {}", sections.join("  |  "));
             }
         }
         &self.cached
