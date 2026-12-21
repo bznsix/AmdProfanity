@@ -89,9 +89,9 @@ impl GpuTelemetry {
                 return &self.cached;
             };
 
-            let mut parts: Vec<String> = Vec::with_capacity(6);
+            let mut parts: Vec<String> = Vec::with_capacity(4);
             if let Some(busy) = Self::read_u64(&dev.join("gpu_busy_percent")) {
-                parts.push(format!("GPU {busy}%"));
+                parts.push(format!("{busy}%"));
             }
             if let Some(uw) = Self::read_u64(&hm.join("power1_average"))
                 .or_else(|| Self::read_u64(&hm.join("power1_input")))
@@ -119,20 +119,24 @@ impl GpuTelemetry {
                     _ => {}
                 }
             }
+            let mut temps: Vec<String> = Vec::with_capacity(3);
             if let Some(c) = edge {
-                parts.push(format!("edge {c}°C"));
+                temps.push(format!("e{c}"));
             }
             if let Some(c) = junc {
-                parts.push(format!("junc {c}°C"));
+                temps.push(format!("j{c}"));
             }
             if let Some(c) = mem {
-                parts.push(format!("mem {c}°C"));
+                temps.push(format!("m{c}"));
+            }
+            if !temps.is_empty() {
+                parts.push(format!("{}°C", temps.join("/")));
             }
 
             if parts.is_empty() {
                 self.cached.clear();
             } else {
-                self.cached = format!("  |  {}", parts.join("  "));
+                self.cached = format!(" | {}", parts.join(" "));
             }
         }
         &self.cached
@@ -233,7 +237,7 @@ impl Reporter for TerminalReporter {
         if self.quiet {
             return;
         }
-        let mut line = format!("{CLEAR_LINE}Speed: {:.3} MH/s", total / 1.0e6);
+        let mut line = format!("{CLEAR_LINE}Speed: {:.1} MH/s", total / 1.0e6);
         if per_device.len() > 1 {
             for (i, speed) in per_device.iter().enumerate() {
                 line.push_str(&format!("  GPU{i}: {:.3} MH/s", speed / 1.0e6));
