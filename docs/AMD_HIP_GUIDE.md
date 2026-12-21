@@ -53,6 +53,11 @@ Key files:
    - Tested splitting EC point generation (`k_gen_xy`: `7.39 ms`, 7.3%) from pure 6-way Keccak (`k_keccak_6way`: `94.33 ms`, 92.7%).
    - Combined split throughput was `1970–1979 MH/s`, confirming the fused v3 kernel (`1935–1952 MH/s`) is already within ~1.4% of the split prototype with lower complexity and VRAM footprint.
 
+### v3.1 (LLVM 21 `gfx12*` post-RA scheduler fix, +22–24 MH/s warm / +1.2%)
+- Disabling LLVM's post-RA machine scheduler (`-mllvm -enable-post-misched=false` in `crates/miner-backend/build.rs` when `HIP_ARCH` starts with `gfx12`) preserves the fused Keccak/secp256k1 instruction order and improves warm steady-state throughput from `1936.4 MH/s` to `1957.9–1960.0 MH/s` in alternating A/B runs (`j85°C / 339W`), with identical `VGPRs: 234` and `ScratchSize: 0`.
+- Pure-Keccak ablation on `gfx1201` (340 W, `post-misched=OFF`): `2203–2213 MH/s` (97.6% of the 1-inst/cycle/SIMD ceiling at 3.13 GHz), EC + `pPrefix`: `26.78 ms` (6.6%), GLV `fe32_mul_beta`: `6.56 ms` (1.6%), fused overhead: `~8 ms` (2.0%).
+- Variants tested and rejected on `gfx1201` because they were slower inside the fused kernel: parallel-row `mul_par`/`sqr_par`/`fe32_reduce_fast` (dropped VGPRs `234 → 171`, `0` errors on 2M pairs, but `beta` regressed `6.56 → 8.10 ms`), 11×24-bit `v_mul_u32_u24` (`5.51 ms` vs `3.45 ms` despite `u24` being ~3.2× faster per op than `v_mad_co_u64_u32`), L3-chunked split (`T=1/2/4`: launch/drain overhead), LDS state offloading (capped occupancy at 3–4 waves/SIMD), `__noinline__ fe32_inv` (ABI scratch spill `48 B/lane`), explicit `v_xor3_b32` inline asm in unrolled loops, and `-mcumode`.
+
 ---
 
 ## 3. Launch Parameter Sweep (v3)
@@ -88,12 +93,45 @@ rocm-smi --showuse --showtemp --showpower --showclocks
 rocm-smi --showmeminfo vram --showpids
 ```
 
-### Optional GPU Power / Profile Tuning (requires root)
-By default, AMD GPUs may boot with the `BOOTUP DEFAULT` power profile below the maximum board power limit (e.g. ~296 W vs 340 W max on RX 9070 XT):
-```bash
-sudo rocm-smi --setprofile 4        # COMPUTE profile
-sudo rocm-smi --setpoweroverdrive 340
-```
+### Optional RDNA4 OverDrive Undervolting (Linux `amdgpu`, runtime-only)
+Stock RX 9070 XT hits its 340 W power limit at ~3100 MHz warm (`~1958 MH/s` with v3.1). Undervolting lowers the voltage required per clock so the card boosts higher inside the exact same 340 W power cap without adding voltage stress or heat.
+
+1. **Enable OverDrive once** by flipping bit `0x4000` (`PP_OVERDRIVE_MASK`) in `amdgpu.ppfeaturemask` (stock Ubuntu default is `0xfff7bfff`, so `0xfff7ffff` is the minimal change):
+   ```bash
+   sudo cp /etc/default/grub /etc/default/grub.bak.1miner
+   # Add amdgpu.ppfeaturemask=0xfff7ffff to GRUB_CMDLINE_LINUX_DEFAULT
+   sudo update-grub
+   sudo reboot
+   ```
+   After reboot, `/sys/class/drm/card*/device/pp_od_clk_voltage` exposes `OD_VDDGFX_OFFSET` (`-200 mV .. 0 mV`), `OD_SCLK_OFFSET` (`-500 .. +1000 MHz`), and `power1_cap_max` (`374 W` on RX 9070 XT).
+
+2. **Apply / inspect / reset runtime settings** with `scripts/tune_rdna4.sh` (sysfs only; automatically resets to stock `0 mV / 340 W` on reboot):
+   ```bash
+   ./scripts/tune_rdna4.sh status              # Inspect active OD & power cap
+   ./scripts/tune_rdna4.sh apply -95 340       # 24/7 sweet spot (~2.04–2.06 GH/s, junc ~80–86°C)
+   ./scripts/tune_rdna4.sh max                 # -110 mV / 374 W (~2.10 GH/s, junc ~92°C)
+   ./scripts/tune_rdna4.sh reset               # Immediately restore stock 0 mV / default cap
+   ```
+
+3. **Measured RX 9070 XT (`gfx1201`) sweep (v3.1, `-i 512 -I 131072 -w 128`, CPU verification enabled)**:
+
+| `vo` Offset | Power Cap | Measured Speed | SCLK | Power | Edge / Junc / Mem | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `0 mV` | 340 W | 1957.9 MH/s | 3098 MHz | 340 W | 50 / 83 / 57°C | v3.1 stock baseline (up from 1936.4 MH/s) |
+| `-40 mV` | 340 W | 2008.4 MH/s | 3173 MHz | 340 W | 51 / 84 / 58°C | Breaks 2.00 GH/s |
+| `-60 mV` | 340 W | 2022.2 MH/s | 3196 MHz | 339 W | 51 / 84 / 60°C | Verified |
+| `-80 mV` | 340 W | 2033.7 MH/s | 3214 MHz | 339 W | 51 / 84 / 60°C | Verified |
+| `-90 mV` | 340 W | 2042.5 MH/s | 3226 MHz | 339 W | 52 / 85 / 61°C | Verified |
+| **`-95 mV`** | **340 W** | **2044.6 MH/s** | **3236 MHz** | **339 W** | **53 / 86 / 64°C** | **Recommended 24/7 sweet spot (45 s sustained, 25 mV margin)** |
+| `-100 mV` | 340 W | 2051.8 MH/s | 3243 MHz | 339 W | 52 / 85 / 62°C | Verified |
+| `-105 mV` | 340 W | 2056.7 MH/s | 3253 MHz | 339 W | 52 / 85 / 62°C | Verified |
+| `-110 mV` | 340 W | 2062.0 MH/s | 3255 MHz | 339 W | 52 / 85 / 62°C | Near stretching edge |
+| `-120 mV` | 340 W | 1979.3 MH/s | 3301 MHz | 330 W | 51 / 83 / 60°C | RDNA4 clock-stretching cliff (power drops) |
+| `-90 mV` | 374 W | 2076.8 MH/s | 3281 MHz | 373 W | 53 / 91 / 62°C | +34 W for +1.6% |
+| `-100 mV`, `s +100` | 374 W | 2090.2 MH/s | 3301 MHz | 373 W | 53 / 91 / 62°C | Verified |
+| `-110 mV` | 374 W | 2098.0 MH/s | 3314 MHz | 373 W | 53 / 92 / 63°C | Peak measured (+8.4% vs original 1936.4 MH/s) |
+
+Silicon varies between cards, so start at `-40 mV` and step down while checking `1miner` hits stay verified (`0` `[UNVERIFIED]` lines) and `dmesg` shows no `amdgpu` resets. On this machine's `pp_power_profile_mode`, `COMPUTE` is profile index `5` (not `4`), and switching profile / locking `MCLK`/`FCLK` alone did not beat `auto` + `BOOTUP_DEFAULT` without OverDrive undervolting.
 
 ---
 
