@@ -23,13 +23,14 @@ fn main() {
     let obj_path = out_dir.join("profanity_hip.o");
     let lib_path = out_dir.join("libminer_hip.a");
 
-    let status = Command::new("hipcc")
-        .args([
-            "-c",
-            &format!("--offload-arch={arch}"),
-            "-O3",
-            "-fPIC",
-        ])
+    let mut cmd = Command::new("hipcc");
+    cmd.args(["-c", &format!("--offload-arch={arch}"), "-O3", "-fPIC"]);
+    // On RDNA4 (gfx1201), LLVM's post-RA machine scheduler hurts the fused
+    // Keccak/secp256k1 loop ordering (~+1.2% / +22–24 MH/s warm on RX 9070 XT).
+    if arch.starts_with("gfx12") {
+        cmd.args(["-mllvm", "-enable-post-misched=false"]);
+    }
+    let status = cmd
         .arg(&hip_src)
         .arg("-o")
         .arg(&obj_path)
