@@ -1,0 +1,166 @@
+name: docker
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      republish:
+        description: Push even when this version is already in the registry
+        type: boolean
+        default: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: 1miner:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test image
+        run: |
+          docker run --rm 1miner:ci --help | grep -q 'Usage: 1miner'
+          docker run --rm 1miner:ci clinfo --version
+          # One banner, and both other counts have happened. Two meant the
+          # entrypoint had gone on to start a second, unlogged search. None meant
+          # the container exited before tee had copied the line, which lost the
+          # end of every logged run — and of the platform's own log with it,
+          # since that output goes through tee as well.
+          banners=$(docker run --rm -e MINER_OUTPUT=/tmp/run.log 1miner:ci --version | grep -c '^1miner ' || true)
+          [ "$banners" = "1" ] || { echo "the entrypoint printed $banners version banners" >&2; exit 1; }
+          # The file itself, read once the container is gone. Reading it from
+          # inside would race tee exactly as the old redirect did.
+          mkdir -p out
+          docker run --rm -v "$PWD/out:/out" -e MINER_OUTPUT=/out/run.log 1miner:ci --version
+          grep -q '^1miner ' out/run.log \
+            || { echo "MINER_OUTPUT did not outlive the container" >&2; exit 1; }
+          # No GPU on the runner, so a real search must fail to start — with
+          # MINER_OUTPUT set as well, where the failure used to be swallowed.
+          ! docker run --rm 1miner:ci create3 \
+            --deployer 0x0000000000000000000000000000000000000001 \
+            --leading 0
+          ! docker run --rm -e MINER_OUTPUT=/tmp/run.log 1miner:ci create3 \
+            --deployer 0x0000000000000000000000000000000000000001 \
+            --leading 0
+          # `bench` is a script beside the binary rather than a subcommand of
+          # it, so the entrypoint routes it and only the image proves that the
+          # script was copied in and made executable at all.
+          docker run --rm 1miner:ci bench -h | grep -q 'Whole-machine benchmark'
+          # Its self-test gate is what should stop it here, before it spends
+          # several minutes measuring a machine that cannot mine.
+          ! docker run --rm 1miner:ci bench --fast
+
+      - name: Read the version out of the image
+        id: version
+        run: |
+          # The binary's own --version rather than Cargo.toml, so the tag names
+          # what is inside the image instead of what the checkout claims.
+          version=$(docker run --rm 1miner:ci --version | awk 'END { print $NF }')
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "no version in the image's --version output: '$version'" >&2; exit 1 ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "minor=${version%.*}" >> "$GITHUB_OUTPUT"
+
+      - name: Check the tag agrees with the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # A tag that disagrees publishes an image whose name and contents
+          # differ, and nothing downstream would say so.
+          tag=${GITHUB_REF#refs/tags/v}
+          if [ "$tag" != "$VERSION" ]; then
+            echo "tag v$tag does not match the built version $VERSION" >&2
+            echo "match the workspace version in Cargo.toml to the tag, or move the tag" >&2
+            exit 1
+          fi
+
+      - name: Log in to the container registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide whether this version needs publishing
+        if: github.event_name != 'pull_request'
+        id: decide
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REPUBLISH: ${{ github.event.inputs.republish }}
+        run: |
+          image=$(echo "$REGISTRY/$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')
+          # Ask the registry rather than diff Cargo.toml against the previous
+          # commit: a push that failed, or a bump that arrived inside a merge,
+          # then still publishes on the next run instead of being skipped for
+          # good.
+          if [ "$REPUBLISH" = "true" ]; then
+            publish=true
+            reason="publishing $image:$VERSION again, as requested"
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            # A tag pushed alongside its commit starts a second run of the same
+            # build, racing the one from the default branch. Whichever lost
+            # would find the version published and skip — and if the tag won,
+            # `latest` would stay on the previous release, because only a
+            # default-branch run carries that tag. Checking the tag against the
+            # version is what this run is for.
+            publish=false
+            reason="tag build: $VERSION is published by the push to the default branch, not from the tag"
+          elif docker buildx imagetools inspect "$image:$VERSION" >/dev/null 2>&1; then
+            publish=false
+            reason="not published: $image:$VERSION already exists. Bump the workspace version in Cargo.toml to release."
+          else
+            publish=true
+            reason="publishing $image:$VERSION"
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "$reason"
+          echo "$reason" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect image tags
+        if: steps.decide.outputs.publish == 'true'
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.decide.outputs.image }}
+          # No branch or sha tags: a push only happens when the version changed,
+          # so a per-commit tag would be a second name for the release digest.
+          # The commit is on the image as an OCI revision label either way.
+          tags: |
+            type=raw,value=${{ steps.version.outputs.version }}
+            type=raw,value=${{ steps.version.outputs.minor }}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Push image
+        if: steps.decide.outputs.publish == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
