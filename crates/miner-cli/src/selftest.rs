@@ -150,6 +150,7 @@ fn planted_target(mode: MineMode, common: &CommonArgs) -> anyhow::Result<bool> {
         duration: Some(std::time::Duration::from_secs(20)),
         verify: true,
         exact: None,
+        min_score: None,
     };
 
     let mut backend = crate::open_backend(common, &job.mode, &tuning)?;
@@ -219,6 +220,7 @@ fn profanity_agreement(contract: bool, common: &CommonArgs) -> anyhow::Result<bo
         duration: Some(Duration::from_secs(20)),
         verify: true,
         exact: None,
+        min_score: None,
     };
 
     let mut backend = crate::open_backend(common, &job.mode, &tuning)?;

@@ -186,6 +186,20 @@ pub struct ScoringArgs {
     /// Range maximum nibble, 0-15. Defaults to 15.
     #[arg(long, short = 'M')]
     pub max: Option<u8>,
+
+    /// Report every hit scoring at least this value (including ties), instead
+    /// of raising the bar after each find. Currently supported on --backend hip.
+    #[arg(long = "min-score", value_parser = min_score_value)]
+    pub min_score: Option<u32>,
+}
+
+/// Highest score an Ethereum address can achieve (40 hex nibbles).
+fn min_score_value(s: &str) -> Result<u32, String> {
+    match s.parse::<u32>() {
+        Ok(v) if (1..=40).contains(&v) => Ok(v),
+        Ok(_) => Err("must be between 1 and 40".into()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Highest `--inverse-size` accepted. `PROFANITY_INVERSE_SIZE` is the length of
@@ -296,6 +310,8 @@ pub struct Scoring {
     /// The `--exact` masks, each with the text it was written as, because a
     /// mask is what identifies a hit in that mode and a score no longer does.
     pub exact: Option<Vec<(String, ScoreSpec)>>,
+    /// When set, report every hit with `score >= min_score` (including ties).
+    pub min_score: Option<u32>,
 }
 
 /// Reject a scoring mask that no address could ever score against.
@@ -437,8 +453,18 @@ impl ScoringArgs {
                     }
                 }
 
+                if let Some(min_score) = self.min_score {
+                    if name == "--exact" || name == "--benchmark" {
+                        anyhow::bail!("--min-score {min_score} cannot be combined with {name}");
+                    }
+                }
+
                 let exact = (name == "--exact").then_some(exact);
-                Ok(Scoring { spec, exact })
+                Ok(Scoring {
+                    spec,
+                    exact,
+                    min_score: self.min_score,
+                })
             }
             0 => anyhow::bail!(
                 "choose a scoring mode, for example --leading 0, --matching dead, --zeros or --benchmark"
@@ -775,5 +801,48 @@ mod tests {
             resolve_bytecode_hash(None).unwrap(),
             DEFAULT_PROXY_CODE_HASH
         );
+    }
+
+    #[test]
+    fn min_score_is_bounded_and_conflicts_with_exact_and_benchmark() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "1miner",
+                "profanity",
+                "--public-key",
+                "00",
+                "--leading",
+                "0",
+            ];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+
+        assert!(parse(&["--min-score", "0"]).is_err());
+        assert!(parse(&["--min-score", "41"]).is_err());
+        assert!(parse(&["--min-score", "1"]).is_ok());
+        assert!(parse(&["--min-score", "11"]).is_ok());
+        assert!(parse(&["--min-score", "40"]).is_ok());
+
+        let exact = ScoringArgs {
+            exact: vec!["0000".into()],
+            min_score: Some(11),
+            ..Default::default()
+        };
+        assert!(exact.resolve().is_err());
+
+        let bench = ScoringArgs {
+            benchmark: true,
+            min_score: Some(11),
+            ..Default::default()
+        };
+        assert!(bench.resolve().is_err());
+
+        let valid = ScoringArgs {
+            leading: Some('0'),
+            min_score: Some(11),
+            ..Default::default()
+        };
+        assert_eq!(valid.resolve().unwrap().min_score, Some(11));
     }
 }

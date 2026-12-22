@@ -428,6 +428,7 @@ mod tests {
             duration: None,
             verify: true,
             exact: None,
+            min_score: None,
         }
     }
 

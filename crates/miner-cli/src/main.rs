@@ -125,9 +125,16 @@ fn mine(
         duration: common.seconds.map(Duration::from_secs),
         verify: !common.no_verify,
         exact: scoring.exact.map(|_| masks),
+        min_score: scoring.min_score,
     };
 
     let mut backend = open_backend(common, &mode, &tuning)?;
+    if job.min_score.is_some() && backend.name() != "hip" {
+        anyhow::bail!(
+            "--min-score is currently only supported with --backend hip (got {})",
+            backend.name()
+        );
+    }
     print_devices(backend.as_ref(), common, &mode, args);
     if !labels.is_empty() {
         let plural = if labels.len() == 1 { "mask" } else { "masks" };
@@ -135,6 +142,12 @@ fn mine(
             "Exact: reporting every address matching {} {plural} in full, \
              up to {EXACT_CAPACITY} per round per device.",
             labels.len()
+        );
+        println!();
+    } else if let Some(min_score) = job.min_score {
+        println!(
+            "Min score: reporting every hit with score >= {min_score} (including ties), \
+             up to {EXACT_CAPACITY} per round per device."
         );
         println!();
     }

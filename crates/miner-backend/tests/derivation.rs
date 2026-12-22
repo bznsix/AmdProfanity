@@ -116,6 +116,7 @@ fn planted_target(mut backend: Box<dyn Backend>, mode: MineMode, round_size: usi
         duration: Some(Duration::from_secs(30)),
         verify: true,
         exact: None,
+        min_score: None,
     };
 
     let hits = run_until(&mut *backend, &job, 20);
@@ -200,6 +201,7 @@ fn exact_matches(mut backend: Box<dyn Backend>, round_size: usize, capped: bool)
         duration: Some(Duration::from_secs(seconds)),
         verify: true,
         exact: Some(vec![spec]),
+        min_score: None,
     };
     assert!(job.is_exact());
 
@@ -287,6 +289,7 @@ fn exact_matches_several_masks(mut backend: Box<dyn Backend>, round_size: usize)
         duration: Some(Duration::from_secs(3)),
         verify: true,
         exact: Some(masks.clone()),
+        min_score: None,
     };
 
     let collector = Collector::default();
@@ -335,6 +338,7 @@ fn profanity_job(cfg: ProfanityConfig, score: ScoreSpec, seconds: u64) -> Job {
         duration: Some(Duration::from_secs(seconds)),
         verify: true,
         exact: None,
+        min_score: None,
     }
 }
 
@@ -514,6 +518,7 @@ fn profanity_exact_matches(backend: &mut dyn Backend, seconds: u64, digits: usiz
         duration: Some(Duration::from_secs(seconds)),
         verify: true,
         exact: Some(masks),
+        min_score: None,
     };
 
     // Both masks matching is the assertion that catches a kernel testing only
@@ -597,6 +602,7 @@ fn ordinary_scoring_reports_only_improvements() {
         duration: Some(Duration::from_secs(2)),
         verify: true,
         exact: None,
+        min_score: None,
     };
 
     let collector = Collector::default();
@@ -649,6 +655,7 @@ fn a_chunked_round_reaches_a_later_work_item(open: impl Fn() -> Box<dyn Backend>
         duration: Some(Duration::from_secs(20)),
         verify: true,
         exact: None,
+        min_score: None,
     };
 
     let hits = run_until(&mut *open(), &job, 20);
@@ -719,6 +726,7 @@ fn every_scorer_agrees_with_the_cpu(open: impl Fn() -> Box<dyn Backend>, label: 
             duration: Some(Duration::from_secs(1)),
             verify: true,
             exact: None,
+            min_score: None,
         };
 
         let hits = run_until(&mut *open(), &job, u32::MAX);
@@ -918,6 +926,7 @@ mod opencl {
             duration: Some(Duration::from_secs(2)),
             verify: true,
             exact: None,
+            min_score: None,
         };
 
         let collector = Collector::default();
@@ -953,6 +962,7 @@ mod opencl {
                 duration: Some(Duration::from_secs(30)),
                 verify: true,
                 exact: None,
+                min_score: None,
             };
 
             let hits = run_until(&mut b, &job, 20);

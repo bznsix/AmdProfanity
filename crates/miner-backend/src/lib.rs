@@ -146,6 +146,9 @@ pub struct Job {
     /// matched. Only `data1` and `data2` of each spec are read; the function
     /// is not, since the exact kernels do not score.
     pub exact: Option<Vec<ScoreSpec>>,
+    /// When set, report every hit with `score >= min_score` (including ties)
+    /// without raising the threshold, using the queue result layout.
+    pub min_score: Option<u32>,
 }
 
 impl Job {

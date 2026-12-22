@@ -816,7 +816,11 @@ __device__ __forceinline__ void eval_keccak_pruned_leading(
     }
 }
 
+static constexpr size_t RESULT_SLOTS = 257;
+static constexpr size_t SCORE_SLOTS  = 41;
+
 // Fast Keccak-256 sharing normalized x & bswapped a00..a03 across (x, +y) and (x, -y)
+template <bool KeepAll = false>
 __device__ __forceinline__ void eval_keccak_pruned_leading_pre(
     u64x a00, u64x a01, u64x a02, u64x a03,
     u64x a04, u64x a10, u64x a11, u64x a12,
@@ -1022,14 +1026,24 @@ __device__ __forceinline__ void eval_keccak_pruned_leading_pre(
         ++score;
     }
     if (score > 0 && (uint32_t)score > scoreMax) {
-        if (atomicAdd(&foundFlags[score], 1u) == 0u) {
-            results[score].foundId = packedId;
-            for (int k = 0; k < 20; ++k) results[score].foundHash[k] = address[k];
-            results[score].found = 1u;
+        if constexpr (KeepAll) {
+            uint32_t slot = atomicAdd(&foundFlags[0], 1u) + 1u;
+            if (slot < RESULT_SLOTS) {
+                results[slot].foundId = packedId;
+                for (int k = 0; k < 20; ++k) results[slot].foundHash[k] = address[k];
+                results[slot].found = (uint32_t)score;
+            }
+        } else {
+            if (atomicAdd(&foundFlags[score], 1u) == 0u) {
+                results[score].foundId = packedId;
+                for (int k = 0; k < 20; ++k) results[score].foundHash[k] = address[k];
+                results[score].found = 1u;
+            }
         }
     }
 }
 
+template <bool KeepAll = false>
 __device__ __forceinline__ void eval_point_6way(
     const Fe32& rawX,
     const Fe32& rawY,
@@ -1060,7 +1074,7 @@ __device__ __forceinline__ void eval_point_6way(
             u64x a10 = { __builtin_bswap32(y.d[5]), __builtin_bswap32(y.d[4]) };
             u64x a11 = { __builtin_bswap32(y.d[3]), __builtin_bswap32(y.d[2]) };
             u64x a12 = { __builtin_bswap32(y.d[1]), __builtin_bswap32(y.d[0]) };
-            eval_keccak_pruned_leading_pre(
+            eval_keccak_pruned_leading_pre<KeepAll>(
                 a00, a01, a02, a03, a04, a10, a11, a12,
                 basePacked | (uint32_t)(e * 2 + s), scoreMax, wantNibble, results, foundFlags);
         }
@@ -1325,6 +1339,7 @@ __global__ void profanity_init_centers_kernel(
 }
 
 // Fast-path fused C ± j*G kernel for EOA `--leading <0..f>` (~1.49 GH/s on RX 9070 XT)
+template <bool KeepAll = false>
 __global__ __launch_bounds__(128)
 void profanity_dual_leading_kernel(
     uint4* __restrict__ pCenter,
@@ -1390,7 +1405,7 @@ void profanity_dual_leading_kernel(
             Fe32 lam = fe32_mul(fe32_sub(gy, cy), inv_j);
             Fe32 px  = fe32_sub(fe32_sqr(lam), sumX);
             Fe32 py  = fe32_sub(fe32_mul(lam, fe32_sub(cx, px)), cy);
-            eval_point_6way(
+            eval_point_6way<KeepAll>(
                 px, py, (gid << PACKED_SHIFT) | (stepIdx << SYM_BITS), scoreMax, wantNibble, results, foundFlags);
         }
     }
@@ -1408,6 +1423,7 @@ void profanity_dual_general_kernel(
     uint32_t patternCount,
     uint32_t exactCapacity,
     uint32_t isExact,
+    uint32_t keepAll,
     uint32_t scoreMax,
     uint32_t contract,
     uint32_t halfWidth,
@@ -1480,6 +1496,16 @@ void profanity_dual_general_kernel(
                     }
                     break;
                 }
+            } else if (keepAll != 0u) {
+                int score = score_address(address, mode);
+                if (score > 0 && (uint32_t)score > scoreMax) {
+                    uint32_t slot = atomicAdd(&foundFlags[0], 1u) + 1u;
+                    if (slot <= exactCapacity) {
+                        results[slot].foundId = packedId;
+                        for (int k = 0; k < 20; ++k) results[slot].foundHash[k] = address[k];
+                        results[slot].found = (uint32_t)score;
+                    }
+                }
             } else {
                 int score = score_address(address, mode);
                 if (score > 0 && (uint32_t)score > scoreMax) {
@@ -1499,8 +1525,6 @@ void profanity_dual_general_kernel(
 // ============================================================================
 
 static constexpr int    PIPELINE     = 2;
-static constexpr size_t RESULT_SLOTS = 257;
-static constexpr size_t SCORE_SLOTS  = 41;
 
 struct HipProfanityCtx {
     int deviceIdx;
@@ -1705,12 +1729,13 @@ int hip_profanity_launch_round(
     uint32_t pattern_count,
     uint32_t exact_capacity,
     uint32_t is_exact,
+    uint32_t keep_all,
     uint32_t block_size)
 {
     HipProfanityCtx* ctx = (HipProfanityCtx*)vctx;
     HIP_CHECK(hipSetDevice(ctx->deviceIdx));
 
-    size_t nSlots    = is_exact ? RESULT_SLOTS : SCORE_SLOTS;
+    size_t nSlots    = (is_exact || keep_all) ? RESULT_SLOTS : SCORE_SLOTS;
     size_t resBytes  = nSlots * sizeof(ProfResult);
     size_t flagBytes = nSlots * sizeof(uint32_t);
     HIP_CHECK(hipMemsetAsync(ctx->dResults[slot], 0, resBytes, ctx->stream));
@@ -1725,12 +1750,21 @@ int hip_profanity_launch_round(
     }
 
     if (is_exact == 0u && contract == 0u && mode.function == kLeading) {
-        hipLaunchKernelGGL(
-            profanity_dual_leading_kernel,
-            dim3(grid), dim3(bs), 0, ctx->stream,
-            ctx->dCenter, ctx->dPrefix,
-            ctx->dResults[slot], ctx->dFlags[slot],
-            score_max, mode.data1[0], ctx->halfWidth, ctx->numThreads);
+        if (keep_all != 0u) {
+            hipLaunchKernelGGL(
+                profanity_dual_leading_kernel<true>,
+                dim3(grid), dim3(bs), 0, ctx->stream,
+                ctx->dCenter, ctx->dPrefix,
+                ctx->dResults[slot], ctx->dFlags[slot],
+                score_max, mode.data1[0], ctx->halfWidth, ctx->numThreads);
+        } else {
+            hipLaunchKernelGGL(
+                profanity_dual_leading_kernel<false>,
+                dim3(grid), dim3(bs), 0, ctx->stream,
+                ctx->dCenter, ctx->dPrefix,
+                ctx->dResults[slot], ctx->dFlags[slot],
+                score_max, mode.data1[0], ctx->halfWidth, ctx->numThreads);
+        }
     } else {
         hipLaunchKernelGGL(
             profanity_dual_general_kernel,
@@ -1738,7 +1772,7 @@ int hip_profanity_launch_round(
             ctx->dCenter, ctx->dPrefix,
             ctx->dResults[slot], ctx->dFlags[slot],
             mode, ctx->dPatterns, pattern_count, exact_capacity,
-            is_exact, score_max, contract, ctx->halfWidth, ctx->numThreads);
+            is_exact, keep_all, score_max, contract, ctx->halfWidth, ctx->numThreads);
     }
 
     HIP_CHECK(hipMemcpyAsync(ctx->hResults[slot], ctx->dResults[slot], resBytes, hipMemcpyDeviceToHost, ctx->stream));

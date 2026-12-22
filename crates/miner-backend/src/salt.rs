@@ -166,6 +166,7 @@ mod tests {
             duration: None,
             verify: true,
             exact,
+            min_score: None,
         }
     }
 

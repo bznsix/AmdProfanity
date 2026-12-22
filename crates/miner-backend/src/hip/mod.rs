@@ -7,12 +7,12 @@ use miner_core::{ModeConfig, ProfanityConfig};
 
 use crate::profanity::{
     MpPoint, ResultSlot, RoundContext, Ulong4, be_bytes_to_ulong4, check_offset_fields,
-    device_seed, precomp_table,
+    device_seed, offset_scalar, precomp_table,
 };
 use crate::speed::{DEFAULT_WINDOW, SpeedMeter};
 use crate::{
-    Backend, BackendError, DeviceInfo, EXACT_CAPACITY, Job, MAX_SCORE, Progress, Reporter, Result,
-    wire,
+    Backend, BackendError, DeviceInfo, EXACT_CAPACITY, Hit, Job, MAX_SCORE, Progress, Reporter,
+    Result, wire,
 };
 
 const PIPELINE: usize = 2;
@@ -62,6 +62,7 @@ unsafe extern "C" {
         pattern_count: u32,
         exact_capacity: u32,
         is_exact: u32,
+        keep_all: u32,
         block_size: u32,
     ) -> c_int;
     fn hip_profanity_wait_slot(
@@ -193,6 +194,7 @@ impl HipBackend {
         let mode = wire::Mode::from(&job.score);
         let contract = u32::from(cfg.contract);
         let is_exact = u32::from(job.is_exact());
+        let keep_all = u32::from(job.min_score.is_some());
         let fast_6way = is_exact == 0 && contract == 0 && mode.function == 3;
         let round_hashes = (if fast_6way { 6u64 } else { 1u64 })
             * 2u64
@@ -244,7 +246,7 @@ impl HipBackend {
         let start = Instant::now();
         let mut meter = SpeedMeter::new(DEFAULT_WINDOW, job.tuning.warmup);
         let mut hashes: u64 = 0;
-        let mut best: u64 = 0;
+        let mut best: u64 = job.min_score.map_or(0, |m| u64::from(m.saturating_sub(1)));
         let mut in_flight: Option<(usize, u64)> = None;
         let mut slot_buf = vec![ResultSlot::default(); SLOTS];
 
@@ -292,6 +294,52 @@ impl HipBackend {
                     .checked_sub(stored as u32)
                     .filter(|&d| d > 0)
                 {
+                    items.push(Progress::Dropped {
+                        count: dropped,
+                        device_index: dev.index,
+                    });
+                }
+                items
+            } else if let Some(min_score) = job.min_score {
+                let stored = (exact_count as usize).min(EXACT_CAPACITY);
+                let mut items = Vec::with_capacity(stored + 1);
+                for s in 1..=stored {
+                    let packed = slot_buf[s].found_id;
+                    let gid = packed >> PACKED_SHIFT;
+                    let step_idx = u64::from((packed >> SYM_BITS) & STEP_MASK);
+                    let variant = (packed & SYM_MASK) as u8;
+                    let reported_score = slot_buf[s].found;
+                    let address = slot_buf[s].found_hash;
+                    let offset = offset_scalar(&seed, done * round_stride + step_idx, gid);
+                    let verified = if !job.verify {
+                        true
+                    } else {
+                        let addr_ok = if fast_6way {
+                            miner_core::secp256k1::address_for_offset_variant(
+                                &cfg.seed_public_key,
+                                &offset,
+                                variant,
+                            ) == Some(address)
+                        } else {
+                            cfg.address_for_offset(&offset) == Some(address)
+                        };
+                        let score_ok = miner_core::score(&job.score, &address) == reported_score
+                            && reported_score >= min_score;
+                        addr_ok && score_ok
+                    };
+                    items.push(Progress::Hit(Hit {
+                        score: reported_score,
+                        address,
+                        salt: None,
+                        magic: None,
+                        offset: Some(offset),
+                        variant: fast_6way.then_some(variant),
+                        pattern: None,
+                        device_index: dev.index,
+                        verified,
+                    }));
+                }
+                if let Some(dropped) = exact_count.checked_sub(stored as u32).filter(|&d| d > 0) {
                     items.push(Progress::Dropped {
                         count: dropped,
                         device_index: dev.index,
@@ -358,6 +406,7 @@ impl HipBackend {
                     patterns.len() as u32,
                     EXACT_CAPACITY as u32,
                     is_exact,
+                    keep_all,
                     block_size,
                 )
             };
